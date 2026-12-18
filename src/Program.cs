@@ -579,6 +579,8 @@ internal sealed class AarSyncEngine : IDisposable
 
     public string MatchesDir { get; }
     public string HtmlDir { get; }
+    // Where the Astarte Launcher saves a server's full AAR (.jsonl.gz) when a match is opened there.
+    public string ServerAarDir { get; }
     public int SessionUploaded { get; private set; }
     public int SessionSkipped { get; private set; }
     public int CareerUploaded { get; private set; }
@@ -601,6 +603,7 @@ internal sealed class AarSyncEngine : IDisposable
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Project_Bellum", "Saved", "Telemetry", "Matches")
             : customMatchesDir!;
         HtmlDir = customHtmlDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Astarte Industries", "Astarte Launcher", "after-action", "saved");
+        ServerAarDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Astarte Industries", "Astarte Launcher", "after-action", "server");
 
         var (loadedIds, total) = storage.LoadState();
         cachedSyncedIds = loadedIds;
@@ -626,6 +629,7 @@ internal sealed class AarSyncEngine : IDisposable
             onFileActivity();
         };
         TryAttachWatcher(MatchesDir, wrapped);
+        TryAttachWatcher(ServerAarDir, wrapped);
         if (config.WatchHtmlSaved && !string.IsNullOrWhiteSpace(HtmlDir))
         {
             TryAttachWatcher(HtmlDir, wrapped);
@@ -716,7 +720,7 @@ internal sealed class AarSyncEngine : IDisposable
 
         try
         {
-            var dirs = new List<string> { MatchesDir };
+            var dirs = new List<string> { MatchesDir, ServerAarDir };
             if (config.WatchHtmlSaved && !string.IsNullOrWhiteSpace(HtmlDir))
             {
                 dirs.Add(HtmlDir);
@@ -2220,6 +2224,7 @@ internal sealed class MainSyncForm : Form
                 AppendLog(Directory.Exists(engine.MatchesDir)
                     ? "Watching Bellum Matches: " + engine.MatchesDir
                     : "Waiting for Bellum Matches folder to be created: " + engine.MatchesDir);
+                if (Directory.Exists(engine.ServerAarDir)) AppendLog("Watching Astarte Launcher server AARs: " + engine.ServerAarDir);
                 await TriggerSyncAsync(manual: false);
             }));
         }

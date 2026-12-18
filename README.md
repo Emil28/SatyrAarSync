@@ -11,6 +11,7 @@ It's open so you can see for yourself exactly what it does before you run it.
 **Reads** only these two folders:
 
 - `%LOCALAPPDATA%\Project_Bellum\Saved\Telemetry\Matches`: the match files Bellum writes (`.jsonl.gz`)
+- `%APPDATA%\Astarte Industries\Astarte Launcher\after-action\server`: full match files the launcher downloads when you open a match there (`.jsonl.gz`)
 - `%APPDATA%\Astarte Industries\Astarte Launcher\after-action\saved`: AARs you save as HTML from the launcher
 
 **Sends** only to `https://satyr.page`:

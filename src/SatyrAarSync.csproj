@@ -11,7 +11,7 @@
     <DebugSymbols>false</DebugSymbols>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Product>Satyr PMC Bellum AAR Auto-Uploader</Product>
     <Company>Satyr PMC</Company>
   </PropertyGroup>
