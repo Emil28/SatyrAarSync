@@ -8,7 +8,7 @@ It's open so you can see for yourself exactly what it does before you run it.
 
 ## What it does
 
-**Reads** only these two folders:
+**Reads** only these three folders:
 
 - `%LOCALAPPDATA%\Project_Bellum\Saved\Telemetry\Matches`: the match files Bellum writes (`.jsonl.gz`)
 - `%APPDATA%\Astarte Industries\Astarte Launcher\after-action\server`: full match files the launcher downloads when you open a match there (`.jsonl.gz`)

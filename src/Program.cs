@@ -230,7 +230,19 @@ internal static class JsonHelper
         {
             Directory.CreateDirectory(dir);
         }
-        File.WriteAllText(path, Serialize(value), new UTF8Encoding(false));
+
+        // Write to a sibling temp file first, then atomically overwrite the target so Windows shutdown or
+        // crashes mid-write never leave a 0-byte or truncated uploaded-state.json / config.json.
+        var tempPath = $"{path}.tmp.{Process.GetCurrentProcess().Id}.{Guid.NewGuid().ToString("N").Substring(0, 8)}";
+        try
+        {
+            File.WriteAllText(tempPath, Serialize(value), new UTF8Encoding(false));
+            File.Copy(tempPath, path, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
     }
 }
 
@@ -239,6 +251,42 @@ internal sealed class SyncStorage
     public const string PortableConfigName = "satyr-sync.config.json";
     public const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public const string RunRegistryValueName = "SatyrPmcAarSync";
+    private const string StateMutexName = @"Local\SatyrPmcAarSyncStateMutex";
+
+    private static T WithStateLock<T>(Func<T> action)
+    {
+        using var mutex = new Mutex(false, StateMutexName);
+        var acquired = false;
+        try
+        {
+            try { acquired = mutex.WaitOne(5000); }
+            catch (AbandonedMutexException) { acquired = true; }
+            return action();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
+    internal static string NormalizeHttpServerUrl(string? rawUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(rawUrl))
+        {
+            var trimmed = rawUrl!.Trim().TrimEnd('/');
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+                uri is not null &&
+                (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)))
+            {
+                return trimmed;
+            }
+        }
+        return "https://satyr.page";
+    }
 
     public string AppDir { get; }
     public string ConfigPath { get; }
@@ -279,7 +327,7 @@ internal sealed class SyncStorage
 
             if (current is null || (string.IsNullOrWhiteSpace(current.Token) && !string.IsNullOrWhiteSpace(portableToken)))
             {
-                if (string.IsNullOrWhiteSpace(portable.ServerUrl)) portable.ServerUrl = "https://satyr.page";
+                portable.ServerUrl = NormalizeHttpServerUrl(portable.ServerUrl);
                 portable.Token = portableToken;
                 SaveConfig(portable);
                 if (!string.IsNullOrWhiteSpace(portableToken))
@@ -306,7 +354,7 @@ internal sealed class SyncStorage
                 var loaded = JsonHelper.Deserialize<SyncConfig>(File.ReadAllText(ConfigPath, Encoding.UTF8));
                 if (loaded is not null)
                 {
-                    if (string.IsNullOrWhiteSpace(loaded.ServerUrl)) loaded.ServerUrl = "https://satyr.page";
+                    loaded.ServerUrl = NormalizeHttpServerUrl(loaded.ServerUrl);
                     loaded.Token = UnprotectToken(loaded.Token);
                     return loaded;
                 }
@@ -321,9 +369,7 @@ internal sealed class SyncStorage
 
     public void SaveConfig(SyncConfig config)
     {
-        config.ServerUrl = string.IsNullOrWhiteSpace(config.ServerUrl)
-            ? "https://satyr.page"
-            : config.ServerUrl.Trim().TrimEnd('/');
+        config.ServerUrl = NormalizeHttpServerUrl(config.ServerUrl);
         var plainToken = UnprotectToken(config.Token);
         config.Token = plainToken;
         var toStore = new SyncConfig
@@ -386,56 +432,57 @@ internal sealed class SyncStorage
                 string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal));
     }
 
-    public (HashSet<string> SyncedIds, int TotalUploaded) LoadState()
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var total = 0;
-        var migratedOversizedHtml = false;
-        try
+    public (HashSet<string> SyncedIds, int TotalUploaded) LoadState() =>
+        WithStateLock(() =>
         {
-            if (File.Exists(StatePath))
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var total = 0;
+            var migratedOversizedHtml = false;
+            try
             {
-                var parsed = JsonHelper.Deserialize<SyncStateFile>(File.ReadAllText(StatePath, Encoding.UTF8));
-                if (parsed is not null)
+                if (File.Exists(StatePath))
                 {
-                    total = Math.Max(0, parsed.TotalUploaded);
-                    var needsV2Upgrade = parsed.Version < SyncStateFile.CurrentVersion;
-                    if (parsed.SyncedIds is not null)
+                    var parsed = JsonHelper.Deserialize<SyncStateFile>(File.ReadAllText(StatePath, Encoding.UTF8));
+                    if (parsed is not null)
                     {
-                        foreach (var raw in parsed.SyncedIds)
+                        total = Math.Max(0, parsed.TotalUploaded);
+                        var needsV2Upgrade = parsed.Version < SyncStateFile.CurrentVersion;
+                        if (parsed.SyncedIds is not null)
                         {
-                            if (string.IsNullOrWhiteSpace(raw)) continue;
-                            var id = raw.Trim().ToLowerInvariant();
-                            // One-time v2 upgrade: re-evaluate >100 MB .html files that v1 skipped before local HTML unwrapping existed.
-                            if (needsV2Upgrade && IsOversizedHtmlFallbackKey(id))
+                            foreach (var raw in parsed.SyncedIds)
                             {
-                                migratedOversizedHtml = true;
+                                if (string.IsNullOrWhiteSpace(raw)) continue;
+                                var id = raw.Trim().ToLowerInvariant();
+                                // One-time v2 upgrade: re-evaluate >100 MB .html files that v1 skipped before local HTML unwrapping existed.
+                                if (needsV2Upgrade && IsOversizedHtmlFallbackKey(id))
+                                {
+                                    migratedOversizedHtml = true;
+                                    continue;
+                                }
+                                set.Add(id);
+                            }
+                        }
+                        foreach (var entry in parsed.RetryLater ?? new List<RetryLaterEntry>())
+                        {
+                            // Entries a week past their retry time belong to recordings that are gone: drop them.
+                            if (string.IsNullOrWhiteSpace(entry?.Key) ||
+                                !DateTime.TryParse(entry!.RetryAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var retryAt) ||
+                                retryAt.ToUniversalTime() < DateTime.UtcNow - TimeSpan.FromDays(7))
+                            {
                                 continue;
                             }
-                            set.Add(id);
+                            RetryAfterUtc[entry.Key.Trim().ToLowerInvariant()] = retryAt.ToUniversalTime();
                         }
-                    }
-                    foreach (var entry in parsed.RetryLater ?? new List<RetryLaterEntry>())
-                    {
-                        // Entries a week past their retry time belong to recordings that are gone: drop them.
-                        if (string.IsNullOrWhiteSpace(entry?.Key) ||
-                            !DateTime.TryParse(entry!.RetryAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var retryAt) ||
-                            retryAt.ToUniversalTime() < DateTime.UtcNow - TimeSpan.FromDays(7))
+                        if (needsV2Upgrade && migratedOversizedHtml)
                         {
-                            continue;
+                            SaveStateUnlocked(set, total);
                         }
-                        RetryAfterUtc[entry.Key.Trim().ToLowerInvariant()] = retryAt.ToUniversalTime();
-                    }
-                    if (needsV2Upgrade && migratedOversizedHtml)
-                    {
-                        SaveState(set, total);
                     }
                 }
             }
-        }
-        catch { }
-        return (set, total);
-    }
+            catch { }
+            return (set, total);
+        });
 
     private static bool IsOversizedHtmlFallbackKey(string id)
     {
@@ -450,7 +497,14 @@ internal sealed class SyncStorage
         return long.TryParse(id.Substring(lastColon + 1), out var len) && len > 100_000_000L;
     }
 
-    public void SaveState(HashSet<string> syncedIds, int totalUploaded)
+    public void SaveState(HashSet<string> syncedIds, int totalUploaded) =>
+        WithStateLock(() =>
+        {
+            SaveStateUnlocked(syncedIds, totalUploaded);
+            return 0;
+        });
+
+    private void SaveStateUnlocked(HashSet<string> syncedIds, int totalUploaded)
     {
         var dto = new SyncStateFile
         {
@@ -571,9 +625,11 @@ internal sealed class AarSyncEngine : IDisposable
     private readonly SemaphoreSlim passLock = new SemaphoreSlim(1, 1);
     private readonly HttpClient httpClient;
     private readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
+    private readonly HashSet<string> watchedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> cachedSyncedIds;
 
     private SyncConfig config;
+    private Action? watcherCallback;
     private volatile bool watcherDirty = true;
     private string lastFolderStamp = "";
 
@@ -623,16 +679,22 @@ internal sealed class AarSyncEngine : IDisposable
     public void StartWatchers(Action onFileActivity)
     {
         StopWatchers();
-        Action wrapped = () =>
+        watcherCallback = () =>
         {
             watcherDirty = true;
             onFileActivity();
         };
-        TryAttachWatcher(MatchesDir, wrapped);
-        TryAttachWatcher(ServerAarDir, wrapped);
+        EnsureWatchersAttached();
+    }
+
+    private void EnsureWatchersAttached()
+    {
+        if (watcherCallback is null) return;
+        TryAttachWatcher(MatchesDir, watcherCallback);
+        TryAttachWatcher(ServerAarDir, watcherCallback);
         if (config.WatchHtmlSaved && !string.IsNullOrWhiteSpace(HtmlDir))
         {
-            TryAttachWatcher(HtmlDir, wrapped);
+            TryAttachWatcher(HtmlDir, watcherCallback);
         }
     }
 
@@ -640,7 +702,7 @@ internal sealed class AarSyncEngine : IDisposable
     {
         try
         {
-            if (!Directory.Exists(folder)) return;
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder) || watchedFolders.Contains(folder)) return;
             var w = new FileSystemWatcher(folder)
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
@@ -650,7 +712,9 @@ internal sealed class AarSyncEngine : IDisposable
             w.Created += (_, _) => onFileActivity();
             w.Changed += (_, _) => onFileActivity();
             w.Renamed += (_, _) => onFileActivity();
+            w.Error += (_, _) => onFileActivity();
             watchers.Add(w);
+            watchedFolders.Add(folder);
         }
         catch { }
     }
@@ -662,6 +726,7 @@ internal sealed class AarSyncEngine : IDisposable
             try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
         }
         watchers.Clear();
+        watchedFolders.Clear();
     }
 
     public async Task<TokenVerifyResponseDto> VerifyTokenAsync(string serverUrl, string rawToken, CancellationToken ct)
@@ -694,6 +759,17 @@ internal sealed class AarSyncEngine : IDisposable
     private bool IsWaitingForRetry(string key) =>
         !string.IsNullOrEmpty(key) && storage.RetryAfterUtc.TryGetValue(key, out var retryAt) && DateTime.UtcNow < retryAt;
 
+    private bool HasDueRetryEntry()
+    {
+        if (storage.RetryAfterUtc.Count == 0) return false;
+        var now = DateTime.UtcNow;
+        foreach (var retryAt in storage.RetryAfterUtc.Values)
+        {
+            if (now >= retryAt) return true;
+        }
+        return false;
+    }
+
     private void MarkRejected(UploadWorkItem item)
     {
         var retryAt = DateTime.UtcNow + RejectedRetryDelay;
@@ -720,16 +796,18 @@ internal sealed class AarSyncEngine : IDisposable
 
         try
         {
+            EnsureWatchersAttached();
             var dirs = new List<string> { MatchesDir, ServerAarDir };
             if (config.WatchHtmlSaved && !string.IsNullOrWhiteSpace(HtmlDir))
             {
                 dirs.Add(HtmlDir);
             }
 
-            // Eco fast-exit: when idle (no FileSystemWatcher events, no recent file waiting to settle, and
-            // watched folder timestamps haven't changed), exit in <0.1 ms with zero disk reads or network calls.
+            // Eco fast-exit: when idle (no FileSystemWatcher events, no recent file waiting to settle, no due retry,
+            // and watched folder file stamps haven't changed), exit immediately with zero file opens or network calls.
             var currentStamp = ComputeDirectoryStamp(dirs);
-            if (!forceScan && !watcherDirty && !HasPendingRecentFile && string.Equals(currentStamp, lastFolderStamp, StringComparison.Ordinal))
+            if (!forceScan && !watcherDirty && !HasPendingRecentFile && !HasDueRetryEntry() &&
+                string.Equals(currentStamp, lastFolderStamp, StringComparison.Ordinal))
             {
                 return result;
             }
@@ -1031,6 +1109,8 @@ internal sealed class AarSyncEngine : IDisposable
                     continue;
                 }
 
+                var sourceLengthBefore = item.SourceFile.Length;
+                var sourceWriteTicksBefore = item.SourceFile.LastWriteTimeUtc.Ticks;
                 string uploadPath = item.SourceFile.FullName;
                 string? tempExtractedGzPath = null;
 
@@ -1135,6 +1215,17 @@ internal sealed class AarSyncEngine : IDisposable
                     }
                     else if (code == 413 || code == 400 || code == 422)
                     {
+                        item.SourceFile.Refresh();
+                        if (item.SourceFile.Exists &&
+                            (item.SourceFile.Length != sourceLengthBefore ||
+                             item.SourceFile.LastWriteTimeUtc.Ticks != sourceWriteTicksBefore))
+                        {
+                            // Bellum or Astarte Launcher flushed more bytes while we uploaded: retry in ~8.5s rather than waiting 24 hours.
+                            HasPendingRecentFile = true;
+                            log($"Recording {item.UploadFileName} was still being written; will retry automatically.");
+                            continue;
+                        }
+
                         MarkRejected(item);
                         storage.SaveState(syncedIds, CareerUploaded);
                         result.Errors++;
@@ -2129,9 +2220,10 @@ internal sealed class MainSyncForm : Form
             await TriggerSyncAsync(manual: false);
         };
 
-        // A forced fallback scan recovers missed watcher events and transient upload failures.
+        // Periodic fallback check recovers missed watcher events, newly created folders, due 24h retries, and transient failures
+        // while preserving eco fast-exit when folder stamps and retry queues are unchanged.
         pollTimer = new System.Windows.Forms.Timer { Interval = 60000 };
-        pollTimer.Tick += async (_, _) => await TriggerSyncAsync(manual: false, forceScan: true);
+        pollTimer.Tick += async (_, _) => await TriggerSyncAsync(manual: false, forceScan: false);
 
         // Start watching on HandleCreated (not Form.Shown) because "--minimized" hides the form in
         // SetVisibleCore(false), meaning Form.Shown never fires until the user opens the tray window.
@@ -2381,7 +2473,18 @@ internal sealed class MainSyncForm : Form
 
     private static void OpenUrl(string url)
     {
-        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        try
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                uri is null ||
+                (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch { }
     }
 
     private static string MaskToken(string token) =>

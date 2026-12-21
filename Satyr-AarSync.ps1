@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Satyr PMC — Bellum Automatic AAR Uploader (Readable PowerShell Edition)
     Watches your local Bellum telemetry folder and automatically uploads finished
@@ -31,6 +31,7 @@ param(
     [string]$Token = "",
     [string]$ServerUrl = "",
     [string]$MatchesDir = "",
+    [string]$ServerAarDir = "",
     [string]$HtmlDir = "",
     [switch]$Quiet
 )
@@ -39,6 +40,23 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Net.Http
 try { Add-Type -AssemblyName System.Security } catch {}
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Write-JsonAtomically([string]$Path, [string]$JsonContent) {
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [string]::IsNullOrEmpty($dir) -and -not [System.IO.Directory]::Exists($dir)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+    $tmp = "$Path.tmp.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $JsonContent, $utf8NoBom)
+        [System.IO.File]::Copy($tmp, $Path, $true)
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) {
+            try { [System.IO.File]::Delete($tmp) } catch {}
+        }
+    }
+}
 
 function Protect-SyncToken([string]$Plain) {
     if ([string]::IsNullOrWhiteSpace($Plain)) { return "" }
@@ -92,6 +110,18 @@ function Write-SyncLog([string]$Text) {
     }
 }
 
+function Stop-RunningPsWatchers {
+    $stopped = 0
+    try {
+        $watchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -like "*Satyr-AarSync.ps1*" -and $_.CommandLine -like "*-Watch*" })
+        foreach ($w in $watchers) {
+            try { Stop-Process -Id $w.ProcessId -Force -ErrorAction Stop; $stopped++ } catch {}
+        }
+    } catch {}
+    return $stopped
+}
+
 # Import portable satyr-sync.config.json sitting next to the script on first run
 $LocalPortableConfig = if ($PSScriptRoot) { Join-Path $PSScriptRoot "satyr-sync.config.json" } else { "" }
 if ($LocalPortableConfig -and (Test-Path -LiteralPath $LocalPortableConfig)) {
@@ -109,11 +139,11 @@ if ($LocalPortableConfig -and (Test-Path -LiteralPath $LocalPortableConfig)) {
                 watchHtmlSaved    = if ($null -ne $portable.watchHtmlSaved) { [bool]$portable.watchHtmlSaved } else { $true }
                 showNotifications = if ($null -ne $portable.showNotifications) { [bool]$portable.showNotifications } else { $true }
             }
-            ($importedObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
+            Write-JsonAtomically $ConfigPath ($importedObj | ConvertTo-Json -Depth 4)
             if (-not [string]::IsNullOrWhiteSpace($portableToken)) {
                 try {
                     $portable.token = ""
-                    ($portable | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $LocalPortableConfig -Encoding UTF8
+                    Write-JsonAtomically $LocalPortableConfig ($portable | ConvertTo-Json -Depth 4)
                 } catch {}
             }
             Write-SyncLog "Imported settings from satyr-sync.config.json."
@@ -144,65 +174,132 @@ if (-not [string]::IsNullOrWhiteSpace($Token) -or -not [string]::IsNullOrWhiteSp
         watchHtmlSaved    = $WatchHtml
         showNotifications = $true
     }
-    ($cfgObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
+    Write-JsonAtomically $ConfigPath ($cfgObj | ConvertTo-Json -Depth 4)
 }
 
 if ($UninstallStartup) {
     Remove-ItemProperty -Path $RunRegPath -Name $RunRegName -ErrorAction SilentlyContinue
-    # Also stop a hidden background watcher that is already running, so uploads end now
-    # rather than at the next sign-out.
-    $stoppedWatchers = 0
-    try {
-        $watchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -like "*Satyr-AarSync.ps1*" -and $_.CommandLine -like "*-Watch*" })
-        foreach ($w in $watchers) {
-            try { Stop-Process -Id $w.ProcessId -Force -ErrorAction Stop; $stoppedWatchers++ } catch {}
-        }
-    } catch {}
+    $stoppedWatchers = Stop-RunningPsWatchers
     if ($stoppedWatchers -gt 0) { Write-SyncLog "Stopped the background uploader that was running." }
     Write-SyncLog "Removed Satyr AAR Auto-Uploader from Windows startup."
     exit 0
 }
 
 if ($InstallStartup) {
+    [void](Stop-RunningPsWatchers)
     $InstalledScript = Join-Path $AppDir "Satyr-AarSync.ps1"
     if ($PSCommandPath -and ($PSCommandPath -ne $InstalledScript)) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $InstalledScript -Force
     }
     $Cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstalledScript`" -Watch -Quiet"
     Set-ItemProperty -Path $RunRegPath -Name $RunRegName -Value $Cmd
+    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $InstalledScript, "-Watch", "-Quiet") | Out-Null
     Write-SyncLog "Installed Satyr AAR Auto-Uploader to start automatically with Windows."
     Write-SyncLog "Running initial folder scan now..."
     $Once = $true
 }
 
-$EffectiveMatchesDir = if (-not [string]::IsNullOrWhiteSpace($MatchesDir)) { $MatchesDir }
-                       else { Join-Path $env:LOCALAPPDATA "Project_Bellum\Saved\Telemetry\Matches" }
-$EffectiveHtmlDir    = if (-not [string]::IsNullOrWhiteSpace($HtmlDir)) { $HtmlDir }
-                       elseif ($WatchHtml) { Join-Path $env:APPDATA "Astarte Industries\Astarte Launcher\after-action\saved" }
-                       else { "" }
+$EffectiveMatchesDir   = if (-not [string]::IsNullOrWhiteSpace($MatchesDir)) { $MatchesDir }
+                         else { Join-Path $env:LOCALAPPDATA "Project_Bellum\Saved\Telemetry\Matches" }
+$EffectiveServerAarDir = if (-not [string]::IsNullOrWhiteSpace($ServerAarDir)) { $ServerAarDir }
+                         else { Join-Path $env:APPDATA "Astarte Industries\Astarte Launcher\after-action\server" }
+$EffectiveHtmlDir      = if (-not [string]::IsNullOrWhiteSpace($HtmlDir)) { $HtmlDir }
+                         elseif ($WatchHtml) { Join-Path $env:APPDATA "Astarte Industries\Astarte Launcher\after-action\saved" }
+                         else { "" }
 
 $GuidRegex = [regex]'([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})'
+$StateMutex = New-Object System.Threading.Mutex($false, "Local\SatyrPmcAarSyncStateMutex")
 
-function Load-SyncedIds {
-    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    if (Test-Path -LiteralPath $StatePath) {
-        try {
-            $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($raw -and $raw.syncedIds) {
-                foreach ($id in $raw.syncedIds) {
-                    if (-not [string]::IsNullOrWhiteSpace([string]$id)) { [void]$set.Add(([string]$id).ToLowerInvariant()) }
-                }
-            }
-        } catch {}
+function Invoke-WithStateLock([scriptblock]$Action) {
+    $acquired = $false
+    try {
+        try { $acquired = $StateMutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+        return (& $Action)
+    } finally {
+        if ($acquired) {
+            try { $StateMutex.ReleaseMutex() } catch {}
+        }
     }
-    return ,$set
 }
 
-function Save-SyncedIds($Set) {
-    $arr = @($Set)
-    $obj = [ordered]@{ updatedAt = (Get-Date).ToString("o"); syncedIds = $arr }
-    ($obj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $StatePath -Encoding UTF8
+function Load-SyncState {
+    return Invoke-WithStateLock {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $retryMap = @{}
+        $totalUploaded = 0
+        $nowUtc = [DateTime]::UtcNow
+        if (Test-Path -LiteralPath $StatePath) {
+            try {
+                $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($raw) {
+                    if ($null -ne $raw.totalUploaded) { $totalUploaded = [Math]::Max(0, [int]$raw.totalUploaded) }
+                    if ($raw.syncedIds) {
+                        foreach ($id in $raw.syncedIds) {
+                            if (-not [string]::IsNullOrWhiteSpace([string]$id)) { [void]$set.Add(([string]$id).Trim().ToLowerInvariant()) }
+                        }
+                    }
+                    if ($raw.retryLater) {
+                        foreach ($entry in $raw.retryLater) {
+                            if ($entry -and -not [string]::IsNullOrWhiteSpace([string]$entry.key) -and -not [string]::IsNullOrWhiteSpace([string]$entry.retryAt)) {
+                                $parsedDt = [DateTime]::MinValue
+                                if ([DateTime]::TryParse([string]$entry.retryAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedDt)) {
+                                    $utcDt = $parsedDt.ToUniversalTime()
+                                    if ($utcDt -ge $nowUtc.AddDays(-7)) {
+                                        $retryMap[([string]$entry.key).Trim().ToLowerInvariant()] = $utcDt
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+        return [pscustomobject]@{ SyncedIds = $set; RetryMap = $retryMap; TotalUploaded = $totalUploaded }
+    }
+}
+
+function Save-SyncState($State) {
+    Invoke-WithStateLock {
+        $arr = @($State.SyncedIds | Sort-Object)
+        $retryList = @()
+        foreach ($k in ($State.RetryMap.Keys | Sort-Object)) {
+            $retryList += [ordered]@{
+                key     = $k
+                retryAt = ([DateTime]$State.RetryMap[$k]).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+            }
+        }
+        $obj = [ordered]@{
+            version       = 2
+            updatedAt     = [DateTimeOffset]::UtcNow.ToString("o")
+            totalUploaded = [int]$State.TotalUploaded
+            syncedIds     = $arr
+            retryLater    = $retryList
+        }
+        Write-JsonAtomically $StatePath ($obj | ConvertTo-Json -Depth 4)
+    }
+}
+
+function Test-WaitingForRetry($RetryMap, [string]$Key) {
+    if ([string]::IsNullOrWhiteSpace($Key)) { return $false }
+    $k = $Key.Trim().ToLowerInvariant()
+    if (-not $RetryMap.ContainsKey($k)) { return $false }
+    return ([DateTime]::UtcNow -lt [DateTime]$RetryMap[$k])
+}
+
+function Set-RetryLater($RetryMap, [string]$Guid, [string]$FallbackKey) {
+    $retryAt = [DateTime]::UtcNow.AddDays(1)
+    if (-not [string]::IsNullOrWhiteSpace($Guid)) { $RetryMap[$Guid.ToLowerInvariant()] = $retryAt }
+    if (-not [string]::IsNullOrWhiteSpace($FallbackKey)) { $RetryMap[$FallbackKey.ToLowerInvariant()] = $retryAt }
+}
+
+function Clear-RetryLater($RetryMap, [string]$Guid, [string]$FallbackKey) {
+    if (-not [string]::IsNullOrWhiteSpace($Guid)) { [void]$RetryMap.Remove($Guid.ToLowerInvariant()) }
+    if (-not [string]::IsNullOrWhiteSpace($FallbackKey)) { [void]$RetryMap.Remove($FallbackKey.ToLowerInvariant()) }
+}
+
+function Test-SupportedAarFileName([string]$Name) {
+    $n = $Name.ToLowerInvariant()
+    return ($n.EndsWith(".jsonl.gz") -or $n.EndsWith(".jsonl") -or $n.EndsWith(".html") -or $n.EndsWith(".htm") -or $n.EndsWith(".aar"))
 }
 
 function Test-FileReady([System.IO.FileInfo]$File, [bool]$SkipQuietDelay = $false) {
@@ -224,7 +321,7 @@ function Test-FileReady([System.IO.FileInfo]$File, [bool]$SkipQuietDelay = $fals
 
 $HttpClient = New-Object System.Net.Http.HttpClient
 $HttpClient.Timeout = [TimeSpan]::FromMinutes(3)
-$HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync-PS/1.0")
+$HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync-PS/1.2")
 if (-not [string]::IsNullOrWhiteSpace($EffectiveToken)) {
     if (-not (Test-SafeTokenServer $EffectiveServer)) {
         throw "Refusing to send Personal Upload Token over plain HTTP to '$EffectiveServer'. Use https://."
@@ -234,36 +331,42 @@ if (-not [string]::IsNullOrWhiteSpace($EffectiveToken)) {
 }
 
 function Invoke-SyncPass {
-    $synced = Load-SyncedIds
+    $state = Load-SyncState
+    $synced = $state.SyncedIds
+    $retryMap = $state.RetryMap
+    $hasPending = $false
     $candidates = @()
-    $folders = @($EffectiveMatchesDir, $EffectiveHtmlDir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
+    $folders = @($EffectiveMatchesDir, $EffectiveServerAarDir, $EffectiveHtmlDir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
     foreach ($dir in $folders) {
         $files = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object {
-            $n = $_.Name.ToLowerInvariant()
-            $n.EndsWith(".jsonl.gz") -or $n.EndsWith(".jsonl") -or $n.EndsWith(".html") -or $n.EndsWith(".htm") -or $n.EndsWith(".aar")
+            Test-SupportedAarFileName $_.Name
         } | Sort-Object LastWriteTimeUtc -Descending
         foreach ($f in $files) {
             $m = $GuidRegex.Match($f.Name)
             $guid = if ($m.Success) { $m.Groups[1].Value.ToLowerInvariant() } else { "" }
             if ($guid -and $synced.Contains($guid)) { continue }
             $key = "file:" + $f.FullName.ToLowerInvariant() + ":" + $f.Length
-            if (-not $guid -and $synced.Contains($key)) { continue }
+            if ($synced.Contains($key)) { continue }
+            if ((Test-WaitingForRetry $retryMap $guid) -or (Test-WaitingForRetry $retryMap $key)) { continue }
             $candidates += [pscustomobject]@{ File = $f; Guid = $guid; FallbackKey = $key }
         }
     }
 
-    if ($candidates.Count -eq 0) { return 0 }
+    if ($candidates.Count -eq 0) {
+        return [pscustomobject]@{ Uploaded = 0; HasPending = $false }
+    }
 
-    # Batch-check match GUIDs with server before uploading large files
     $guidsToCheck = @($candidates | Where-Object { $_.Guid } | Select-Object -ExpandProperty Guid -Unique)
-    if ($guidsToCheck.Count -gt 0) {
+    for ($offset = 0; $offset -lt $guidsToCheck.Count; $offset += 250) {
+        $chunk = @($guidsToCheck | Select-Object -Skip $offset -First 250)
+        if ($chunk.Count -eq 0) { break }
         try {
-            $bodyJson = (@{ matchIds = $guidsToCheck } | ConvertTo-Json -Compress)
+            $bodyJson = (@{ matchIds = $chunk } | ConvertTo-Json -Compress)
             $content = New-Object System.Net.Http.StringContent($bodyJson, [System.Text.Encoding]::UTF8, "application/json")
             $resp = $HttpClient.PostAsync("$EffectiveServer/api/aar/check", $content).GetAwaiter().GetResult()
             if ([int]$resp.StatusCode -eq 401) {
                 Write-SyncLog "ERROR: Your Personal Upload Token was rejected (401). Generate a fresh token at $EffectiveServer/auto-upload"
-                return 0
+                return [pscustomobject]@{ Uploaded = 0; HasPending = $true }
             }
             if ($resp.IsSuccessStatusCode) {
                 $checkBody = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
@@ -273,12 +376,13 @@ function Invoke-SyncPass {
                         if ($synced.Add(([string]$ex).ToLowerInvariant())) { $skippedNow++ }
                     }
                     if ($skippedNow -gt 0) {
-                        Save-SyncedIds $synced
+                        Save-SyncState $state
                         Write-SyncLog "Skipped $skippedNow match(es) already on Satyr PMC."
                     }
                 }
             }
         } catch {
+            $hasPending = $true
             Write-SyncLog "Check warning: $($_.Exception.Message)"
         }
     }
@@ -290,14 +394,18 @@ function Invoke-SyncPass {
         $item.File.Refresh()
         if (-not $item.File.Exists) { continue }
         if ($item.File.Length -gt (100L * 1024 * 1024)) {
-            if ($item.Guid) { [void]$synced.Add($item.Guid) }
-            [void]$synced.Add($item.FallbackKey)
-            Save-SyncedIds $synced
-            Write-SyncLog "Skipped $($item.File.Name): larger than the 100 MiB server limit."
+            Set-RetryLater $retryMap $item.Guid $item.FallbackKey
+            Save-SyncState $state
+            Write-SyncLog "Skipped $($item.File.Name): larger than the 100 MiB server limit. Will retry in 24h."
             continue
         }
-        if (-not (Test-FileReady $item.File $Once)) { continue }
+        if (-not (Test-FileReady $item.File $Once)) {
+            $hasPending = $true
+            continue
+        }
 
+        $sizeBefore = $item.File.Length
+        $writeTicksBefore = $item.File.LastWriteTimeUtc.Ticks
         $fs = $null
         $mp = $null
         try {
@@ -320,7 +428,9 @@ function Invoke-SyncPass {
                 if ($matchId) { [void]$synced.Add($matchId) }
                 if ($item.Guid) { [void]$synced.Add($item.Guid) }
                 [void]$synced.Add($item.FallbackKey)
-                Save-SyncedIds $synced
+                Clear-RetryLater $retryMap $item.Guid $item.FallbackKey
+                $state.TotalUploaded++
+                Save-SyncState $state
                 $uploadedNow++
                 $mapInfo = if ($parsed -and $parsed.map) { " ($($parsed.map), $($parsed.players) players)" } else { "" }
                 Write-SyncLog "Uploaded AAR $($item.File.Name)$mapInfo"
@@ -346,39 +456,61 @@ function Invoke-SyncPass {
             elseif ($code -eq 409) {
                 if ($item.Guid) { [void]$synced.Add($item.Guid) }
                 [void]$synced.Add($item.FallbackKey)
-                Save-SyncedIds $synced
+                Clear-RetryLater $retryMap $item.Guid $item.FallbackKey
+                Save-SyncState $state
                 Write-SyncLog "Already uploaded on server: $($item.File.Name)"
             }
             elseif ($code -eq 413 -or $code -eq 400 -or $code -eq 422) {
-                if ($item.Guid) { [void]$synced.Add($item.Guid) }
-                [void]$synced.Add($item.FallbackKey)
-                Save-SyncedIds $synced
-                Write-SyncLog "Skipped $($item.File.Name) (HTTP $code): permanent reject."
+                $item.File.Refresh()
+                if ($item.File.Exists -and ($item.File.Length -ne $sizeBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $writeTicksBefore)) {
+                    $hasPending = $true
+                    Write-SyncLog "File $($item.File.Name) was still being written; will retry shortly."
+                } else {
+                    Set-RetryLater $retryMap $item.Guid $item.FallbackKey
+                    Save-SyncState $state
+                    Write-SyncLog "Skipped $($item.File.Name) (HTTP $code): will retry in 24 hours."
+                }
             }
             elseif ($code -eq 401) {
+                $hasPending = $true
                 Write-SyncLog "ERROR: Invalid or revoked Personal Upload Token (401)."
                 break
             }
             elseif ($code -eq 429 -or $code -eq 503) {
+                $hasPending = $true
                 Write-SyncLog "Server busy / rate limit ($code). Will retry shortly."
                 break
             }
             else {
-                Write-SyncLog "Skipped $($item.File.Name) (HTTP $code): $respText"
+                $hasPending = $true
+                Write-SyncLog "Temporary failure on $($item.File.Name) (HTTP $code): $respText"
             }
         } catch {
+            $hasPending = $true
             Write-SyncLog "Upload error on $($item.File.Name): $($_.Exception.Message)"
         } finally {
             if ($fs) { $fs.Dispose() }
             if ($mp) { $mp.Dispose() }
         }
     }
-    return $uploadedNow
+    return [pscustomobject]@{ Uploaded = $uploadedNow; HasPending = $hasPending }
 }
 
 if ($Once) {
-    $count = Invoke-SyncPass
-    Write-SyncLog "Done. Uploaded $count new match(es) to $EffectiveServer."
+    $pass = Invoke-SyncPass
+    Write-SyncLog "Done. Uploaded $($pass.Uploaded) new match(es) to $EffectiveServer."
+    exit 0
+}
+
+$WatchMutex = New-Object System.Threading.Mutex($true, "Local\SatyrPmcAarSyncPsWatchMutex", [ref]$false)
+$isFirstWatcher = $false
+try {
+    $isFirstWatcher = $WatchMutex.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    $isFirstWatcher = $true
+}
+if (-not $isFirstWatcher) {
+    Write-SyncLog "Another Satyr AAR PowerShell watcher is already running in the background."
     exit 0
 }
 
@@ -387,22 +519,33 @@ Write-SyncLog "Satyr AAR Auto-Uploader watching Bellum matches -> $EffectiveServ
 Write-SyncLog "Matches folder: $EffectiveMatchesDir"
 $lastStamp = ""
 function Get-WatchedStamp {
-    $folders = @($EffectiveMatchesDir, $EffectiveHtmlDir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
+    $folders = @($EffectiveMatchesDir, $EffectiveServerAarDir, $EffectiveHtmlDir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
     $parts = foreach ($d in $folders) {
         $di = Get-Item -LiteralPath $d -ErrorAction SilentlyContinue
-        if ($di) { "$d|$($di.LastWriteTimeUtc.Ticks)" }
+        if ($di) {
+            $count = 0
+            $totalBytes = 0L
+            $maxTicks = $di.LastWriteTimeUtc.Ticks
+            foreach ($f in (Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) {
+                if (-not (Test-SupportedAarFileName $f.Name)) { continue }
+                $count++
+                $totalBytes += $f.Length
+                if ($f.LastWriteTimeUtc.Ticks -gt $maxTicks) { $maxTicks = $f.LastWriteTimeUtc.Ticks }
+            }
+            "$d|$count|$totalBytes|$maxTicks"
+        }
     }
     return ($parts -join ";")
 }
 
-[void](Invoke-SyncPass)
-$lastStamp = Get-WatchedStamp
+$initialPass = Invoke-SyncPass
+$lastStamp = if ($initialPass.HasPending) { "" } else { Get-WatchedStamp }
 
 while ($true) {
     Start-Sleep -Seconds 60
     $curStamp = Get-WatchedStamp
-    if ($curStamp -ne $lastStamp) {
-        [void](Invoke-SyncPass)
-        $lastStamp = Get-WatchedStamp
+    if ([string]::IsNullOrEmpty($lastStamp) -or ($curStamp -ne $lastStamp)) {
+        $pass = Invoke-SyncPass
+        $lastStamp = if ($pass.HasPending) { "" } else { Get-WatchedStamp }
     }
 }
