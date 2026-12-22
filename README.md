@@ -35,6 +35,19 @@ It refuses to send your token over plain `http://`.
 
 **It does not** read any other files, talk to any other server, need admin rights, or install anything else.
 
+## Got a new token?
+
+When you make a new token (**Rotate Token** on [satyr.page/auto-upload](https://satyr.page/auto-upload) or
+`/upload-token` in Discord), the old one stops working at once on every PC. Then either:
+
+- paste the new token into the app and click **Save & Verify**, or
+- download the new pre-configured ZIP and start the `SatyrAarSync.exe` inside it, even while the app is already
+  running in the tray.
+
+A token from a ZIP replaces the saved one only after satyr.page confirms that it works, so starting an old ZIP
+folder never brings back a token that was switched off. If satyr.page rejects your token anyway, the app tells
+you with a tray notification instead of failing quietly.
+
 ## Check that the download matches this code
 
 Each [release](../../releases) is built by GitHub Actions from this repository's code; you can see the build log

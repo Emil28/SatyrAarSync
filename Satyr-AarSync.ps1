@@ -94,6 +94,25 @@ function Test-SafeTokenServer([string]$Url) {
     }
 }
 
+function Test-UploadTokenAccepted([string]$Server, [string]$Candidate) {
+    # $true when the server accepts the token, $false when it rejects it, $null when it could not be asked.
+    $client = $null
+    try {
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [TimeSpan]::FromSeconds(20)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync-PS/1.3")
+        $client.DefaultRequestHeaders.Add("X-Satyr-Token", $Candidate)
+        $resp = $client.GetAsync("$Server/api/aar/token/verify").GetAwaiter().GetResult()
+        if ($resp.IsSuccessStatusCode) { return $true }
+        if ([int]$resp.StatusCode -eq 401) { return $false }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        if ($client) { $client.Dispose() }
+    }
+}
+
 $AppDir = Join-Path $env:LOCALAPPDATA "SatyrPMC\AarSync"
 if (-not (Test-Path -LiteralPath $AppDir)) {
     New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
@@ -122,7 +141,7 @@ function Stop-RunningPsWatchers {
     return $stopped
 }
 
-# Import portable satyr-sync.config.json sitting next to the script on first run
+# Import the satyr-sync.config.json sitting next to the script (from a pre-configured ZIP download)
 $LocalPortableConfig = if ($PSScriptRoot) { Join-Path $PSScriptRoot "satyr-sync.config.json" } else { "" }
 if ($LocalPortableConfig -and (Test-Path -LiteralPath $LocalPortableConfig)) {
     try {
@@ -132,7 +151,31 @@ if ($LocalPortableConfig -and (Test-Path -LiteralPath $LocalPortableConfig)) {
         } else { $null }
         $existingToken = if ($existing -and $existing.token) { Unprotect-SyncToken ([string]$existing.token) } else { "" }
         $portableToken = if ($portable -and $portable.token) { Unprotect-SyncToken ([string]$portable.token) } else { "" }
-        if (-not $existing -or ([string]::IsNullOrWhiteSpace($existingToken) -and -not [string]::IsNullOrWhiteSpace($portableToken))) {
+        $portableServer = if ($portable -and $portable.serverUrl) { ([string]$portable.serverUrl).TrimEnd('/') } else { "https://satyr.page" }
+        $switchToken = $false
+        if ($existing -and -not [string]::IsNullOrWhiteSpace($existingToken) -and -not [string]::IsNullOrWhiteSpace($portableToken) -and $portableToken -cne $existingToken) {
+            # This PC already has a different token. Making a new token on the site switches the old one
+            # off, so a freshly downloaded ZIP has to replace it; a folder from an older download must
+            # never overwrite a newer token, though. The server says which of the two still works.
+            $accepted = if (Test-SafeTokenServer $portableServer) { Test-UploadTokenAccepted $portableServer $portableToken } else { $null }
+            if ($accepted -eq $true) {
+                $switchToken = $true
+            } elseif ($accepted -eq $false) {
+                Write-SyncLog "The token in satyr-sync.config.json no longer works, so the saved token is kept."
+            } else {
+                Write-SyncLog "Could not reach $portableServer to check the token in satyr-sync.config.json; the saved token is kept for now."
+            }
+        }
+        if ($switchToken) {
+            $existing | Add-Member -NotePropertyName token -NotePropertyValue (Protect-SyncToken $portableToken) -Force
+            Write-JsonAtomically $ConfigPath ($existing | ConvertTo-Json -Depth 4)
+            try {
+                $portable.token = ""
+                Write-JsonAtomically $LocalPortableConfig ($portable | ConvertTo-Json -Depth 4)
+            } catch {}
+            Write-SyncLog "Switched to the new upload token from satyr-sync.config.json."
+        }
+        elseif (-not $existing -or ([string]::IsNullOrWhiteSpace($existingToken) -and -not [string]::IsNullOrWhiteSpace($portableToken))) {
             $importedObj = [ordered]@{
                 serverUrl         = if ($portable.serverUrl) { [string]$portable.serverUrl } else { "https://satyr.page" }
                 token             = Protect-SyncToken $portableToken
@@ -179,6 +222,8 @@ if (-not [string]::IsNullOrWhiteSpace($Token) -or -not [string]::IsNullOrWhiteSp
 
 if ($UninstallStartup) {
     Remove-ItemProperty -Path $RunRegPath -Name $RunRegName -ErrorAction SilentlyContinue
+    # Also stop a hidden background watcher that is already running, so uploads end now
+    # rather than at the next sign-out.
     $stoppedWatchers = Stop-RunningPsWatchers
     if ($stoppedWatchers -gt 0) { Write-SyncLog "Stopped the background uploader that was running." }
     Write-SyncLog "Removed Satyr AAR Auto-Uploader from Windows startup."
@@ -321,13 +366,33 @@ function Test-FileReady([System.IO.FileInfo]$File, [bool]$SkipQuietDelay = $fals
 
 $HttpClient = New-Object System.Net.Http.HttpClient
 $HttpClient.Timeout = [TimeSpan]::FromMinutes(3)
-$HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync-PS/1.2")
+$HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync-PS/1.3")
 if (-not [string]::IsNullOrWhiteSpace($EffectiveToken)) {
     if (-not (Test-SafeTokenServer $EffectiveServer)) {
         throw "Refusing to send Personal Upload Token over plain HTTP to '$EffectiveServer'. Use https://."
     }
     $HttpClient.DefaultRequestHeaders.Remove("X-Satyr-Token") | Out-Null
     $HttpClient.DefaultRequestHeaders.Add("X-Satyr-Token", $EffectiveToken)
+}
+
+function Update-TokenFromSavedConfig {
+    # A newer install (a freshly downloaded ZIP, or the tray app) may have saved a new token since this
+    # watcher started. Use it, so a rotated token does not leave this watcher stuck on the old one.
+    try {
+        if (-not (Test-Path -LiteralPath $ConfigPath)) { return $false }
+        $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $saved = if ($cfg -and $cfg.token) { Unprotect-SyncToken ([string]$cfg.token) } else { "" }
+        if ([string]::IsNullOrWhiteSpace($saved) -or $saved -ceq $script:EffectiveToken -or -not (Test-SafeTokenServer $EffectiveServer)) {
+            return $false
+        }
+        $script:EffectiveToken = $saved
+        $HttpClient.DefaultRequestHeaders.Remove("X-Satyr-Token") | Out-Null
+        $HttpClient.DefaultRequestHeaders.Add("X-Satyr-Token", $saved)
+        Write-SyncLog "Switched to the newer upload token in the saved settings."
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 function Invoke-SyncPass {
@@ -356,6 +421,7 @@ function Invoke-SyncPass {
         return [pscustomobject]@{ Uploaded = 0; HasPending = $false }
     }
 
+    # Batch-check match GUIDs with server before uploading large files
     $guidsToCheck = @($candidates | Where-Object { $_.Guid } | Select-Object -ExpandProperty Guid -Unique)
     for ($offset = 0; $offset -lt $guidsToCheck.Count; $offset += 250) {
         $chunk = @($guidsToCheck | Select-Object -Skip $offset -First 250)
@@ -365,7 +431,9 @@ function Invoke-SyncPass {
             $content = New-Object System.Net.Http.StringContent($bodyJson, [System.Text.Encoding]::UTF8, "application/json")
             $resp = $HttpClient.PostAsync("$EffectiveServer/api/aar/check", $content).GetAwaiter().GetResult()
             if ([int]$resp.StatusCode -eq 401) {
-                Write-SyncLog "ERROR: Your Personal Upload Token was rejected (401). Generate a fresh token at $EffectiveServer/auto-upload"
+                if (-not (Update-TokenFromSavedConfig)) {
+                    Write-SyncLog "ERROR: Your Personal Upload Token was rejected (401). Get a new token at $EffectiveServer/auto-upload, then run Install-PowerShell-AutoStart.bat from the new pre-configured ZIP."
+                }
                 return [pscustomobject]@{ Uploaded = 0; HasPending = $true }
             }
             if ($resp.IsSuccessStatusCode) {
@@ -463,6 +531,7 @@ function Invoke-SyncPass {
             elseif ($code -eq 413 -or $code -eq 400 -or $code -eq 422) {
                 $item.File.Refresh()
                 if ($item.File.Exists -and ($item.File.Length -ne $sizeBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $writeTicksBefore)) {
+                    # File was still being flushed by Bellum while we read it — retry on next cycle instead of 24h backoff.
                     $hasPending = $true
                     Write-SyncLog "File $($item.File.Name) was still being written; will retry shortly."
                 } else {
@@ -473,7 +542,9 @@ function Invoke-SyncPass {
             }
             elseif ($code -eq 401) {
                 $hasPending = $true
-                Write-SyncLog "ERROR: Invalid or revoked Personal Upload Token (401)."
+                if (-not (Update-TokenFromSavedConfig)) {
+                    Write-SyncLog "ERROR: Invalid or revoked Personal Upload Token (401)."
+                }
                 break
             }
             elseif ($code -eq 429 -or $code -eq 503) {

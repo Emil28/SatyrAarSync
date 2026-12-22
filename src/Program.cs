@@ -50,6 +50,9 @@ internal static class Program
         using var mutex = new Mutex(true, @"Local\SatyrPmcAarSyncMutex", out var isFirstInstance);
         if (!isFirstInstance)
         {
+            // Started from a newly downloaded pre-configured ZIP while the app already runs in the tray: save the
+            // ZIP's token first (see TryImportPortableConfig), so the running copy switches to it when it comes forward.
+            try { _ = new SyncStorage(); } catch { }
             try { showSignal.Set(); } catch { }
             return 0;
         }
@@ -333,16 +336,76 @@ internal sealed class SyncStorage
                 if (!string.IsNullOrWhiteSpace(portableToken))
                 {
                     // Wipe plaintext token from the extracted folder once safely imported into DPAPI storage.
-                    try
-                    {
-                        portable.Token = "";
-                        JsonHelper.WriteToFile(portablePath, portable);
-                    }
-                    catch { }
+                    WipePortableToken(portablePath, portable);
                 }
+                return;
+            }
+
+            // A ZIP downloaded after Rotate Token carries a new token while the old one is still saved here. Switch
+            // to it only once the server confirms it works, so starting an older ZIP folder can never bring back a
+            // token that was switched off. The other saved settings stay as they are.
+            if (string.IsNullOrWhiteSpace(portableToken)) return;
+            var savedToken = (current.Token ?? "").Trim();
+            if (string.Equals(portableToken, savedToken, StringComparison.Ordinal))
+            {
+                WipePortableToken(portablePath, portable); // already saved, so no plain-text copy needs to stay here
+                return;
+            }
+
+            var serverUrl = NormalizeHttpServerUrl(string.IsNullOrWhiteSpace(portable.ServerUrl) ? current.ServerUrl : portable.ServerUrl);
+            switch (CheckTokenWithServer(serverUrl, portableToken))
+            {
+                case true:
+                    current.Token = portableToken;
+                    SaveConfig(current);
+                    WipePortableToken(portablePath, portable);
+                    break;
+                case false:
+                    WipePortableToken(portablePath, portable); // switched off or unknown: never try it again
+                    break;
+                default:
+                    break; // server not reachable: keep both and try again at the next start
             }
         }
         catch { }
+    }
+
+    private static void WipePortableToken(string portablePath, SyncConfig portable)
+    {
+        try
+        {
+            portable.Token = "";
+            JsonHelper.WriteToFile(portablePath, portable);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Asks the server whether an upload token works: true when it does, false when the server rejects it,
+    /// null when that could not be found out (no connection, no HTTPS, a server error).
+    /// </summary>
+    internal static bool? CheckTokenWithServer(string? serverUrl, string token)
+    {
+        var baseUrl = (string.IsNullOrWhiteSpace(serverUrl) ? "https://satyr.page" : serverUrl!.Trim()).TrimEnd('/');
+        if (!IsSafeServerForToken(baseUrl)) return null;
+        try
+        {
+            // On a pool thread, so waiting here cannot deadlock on the window's synchronization context.
+            return Task.Run(async () =>
+            {
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                client.DefaultRequestHeaders.UserAgent.ParseAdd(AarSyncEngine.UserAgent);
+                using var request = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/api/aar/token/verify");
+                request.Headers.TryAddWithoutValidation("X-Satyr-Token", token.Trim());
+                using var response = await client.SendAsync(request).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode) return (bool?)true;
+                return response.StatusCode == HttpStatusCode.Unauthorized ? false : (bool?)null;
+            }).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public SyncConfig LoadConfig()
@@ -560,6 +623,8 @@ internal sealed class SyncStorage
 
 internal sealed class AarSyncEngine : IDisposable
 {
+    internal const string UserAgent = "SatyrAarSync/2.0";
+
     // Never take an exclusive lock (FileShare.None) on any Bellum or Astarte file.
     private const FileShare NonLockingReadShare = FileShare.ReadWrite | FileShare.Delete;
     private static readonly TimeSpan QuietWriteDelay = TimeSpan.FromSeconds(8);
@@ -666,7 +731,7 @@ internal sealed class AarSyncEngine : IDisposable
         CareerUploaded = total;
 
         httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("SatyrAarSync/2.0");
+        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
     }
 
     public void UpdateConfig(SyncConfig updated)
@@ -1980,6 +2045,7 @@ internal sealed class MainSyncForm : Form
     private readonly Button syncNowButton;
     private bool allowExit;
     private bool backgroundSyncStarted;
+    private bool tokenRejectedNoticeShown;
 
     public MainSyncForm(bool startMinimized, EventWaitHandle showSignal)
     {
@@ -2243,7 +2309,7 @@ internal sealed class MainSyncForm : Form
                 {
                     if (showSignal.WaitOne(1000))
                     {
-                        BeginInvoke(new Action(ShowFromTray));
+                        BeginInvoke(new Action(OnShownBySecondCopy));
                     }
                 }
                 catch { break; }
@@ -2290,6 +2356,38 @@ internal sealed class MainSyncForm : Form
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    // Another copy was just started, for example from a newly downloaded pre-configured ZIP, and may have saved
+    // a new token before handing over to this one: use it now instead of waiting for the old one to be rejected.
+    private void OnShownBySecondCopy()
+    {
+        ShowFromTray();
+        if (TryAdoptNewerSavedToken())
+        {
+            _ = TriggerSyncAsync(manual: false, forceScan: true);
+        }
+    }
+
+    // The settings file is shared with other copies of this app and with the PowerShell uploader's installer.
+    // When it holds a different token than this window, that one was saved later, so switch to it.
+    private bool TryAdoptNewerSavedToken()
+    {
+        string savedToken;
+        try { savedToken = (storage.LoadConfig().Token ?? "").Trim(); } catch { return false; }
+        if (savedToken.Length == 0 || string.Equals(savedToken, (config.Token ?? "").Trim(), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        config.Token = savedToken;
+        engine.UpdateConfig(config);
+        tokenTextBox.Text = savedToken;
+        tokenTextBox.UseSystemPasswordChar = !tokenTextBox.Focused;
+        tokenStatusLabel.ForeColor = TextMuted;
+        tokenStatusLabel.Text = $"Token configured ({MaskToken(savedToken)})";
+        AppendLog("Switched to the newer upload token saved on this PC.");
+        return true;
     }
 
     private void ExitApplication()
@@ -2388,6 +2486,10 @@ internal sealed class MainSyncForm : Form
                 syncNowButton.Text = "Scanning...";
             }
             var res = await engine.RunSyncPassAsync(cts.Token, skipQuietDelay: manual, forceScan: manual || forceScan);
+            if (res.Unauthorized && TryAdoptNewerSavedToken())
+            {
+                res = await engine.RunSyncPassAsync(cts.Token, skipQuietDelay: manual, forceScan: true);
+            }
             if (engine.HasPendingRecentFile)
             {
                 ScheduleDebouncedSync();
@@ -2397,9 +2499,18 @@ internal sealed class MainSyncForm : Form
             {
                 statusBadgeLabel.ForeColor = Color.FromArgb(240, 120, 110);
                 statusBadgeLabel.Text = "Token rejected (401) — update or clear your upload token";
+                if (!tokenRejectedNoticeShown)
+                {
+                    // Uploads stop until the token is fixed, and the window is usually hidden in the tray.
+                    tokenRejectedNoticeShown = true;
+                    ShowBalloonThreadSafe(
+                        "Satyr AAR Sync: matches are not uploading",
+                        "satyr.page rejected your upload token. Open Satyr AAR Sync and paste a new one, or clear the box to upload without a token.");
+                }
             }
             else
             {
+                tokenRejectedNoticeShown = false;
                 statusBadgeLabel.ForeColor = Color.FromArgb(148, 226, 138);
                 statusBadgeLabel.Text = string.IsNullOrWhiteSpace(res.AuthenticatedAs)
                     ? "Watching Bellum Matches folder in background"
